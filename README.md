@@ -102,6 +102,47 @@ the wait returns `TIMED_OUT` immediately.
 
 `head_commit_sha` is a full SHA of 40 or 64 hexadecimal characters; any other value raises `ValueError` before a request. A review pinned to another head ends the wait on the read that names it. Its outcome is `INCOMPLETE` whatever the review's own status, its last gap has the reason code `HEAD_COMMIT_MISMATCH`, and `reason` says that the review is pinned to another head commit. A settled review that names no head has `HEAD_COMMIT_UNAVAILABLE` instead and is not `COMPLETED` either. `outcome.review.head_commit_sha` is the commit the review is pinned to. A patch review's head is a derived revision ID, so no commit matches it. In a GitHub Actions `pull_request` job, `GITHUB_SHA` is the merge commit; pass the pull request's head.
 
+## Progress while waiting
+
+Pass `on_progress` to get an update after each check while the review
+is unfinished. No extra requests are made.
+
+```python
+from proofline import ReviewProgress
+
+
+def show(progress: ReviewProgress) -> None:
+    run = progress.run_progress
+    state = run.state if run else "unknown"
+    print(
+        f"check {progress.poll_count}: {progress.status} ({state}), "
+        f"{progress.elapsed:.0f}s waited, {progress.remaining:.0f}s left"
+    )
+
+
+outcome = client.wait_for_review(organization_id, review_id, on_progress=show)
+print("Final:", outcome.status)
+```
+
+Each update is a `ReviewProgress`:
+
+| Field | Meaning |
+| --- | --- |
+| `status` | The review's status from this check |
+| `run_progress` | Worker state, attempts, due time and last progress, or `None` if the server omits the field or returns null |
+| `elapsed` | Seconds waited so far |
+| `remaining` | Seconds left before the timeout (`0` when `timeout=0`) |
+| `poll_count` | Successful status checks so far, starting at 1 |
+
+The final result is returned separately. It is never sent to the callback.
+
+With `AsyncProoflineClient`, the callback can be a regular or an async
+function. The SDK waits for the callback to finish before continuing.
+
+If the callback raises an error, the wait stops and the error reaches your code.
+
+Time spent in the callback counts towards the timeout.
+
 ## Review exports
 
 Analytics exports are in private beta (`beta-pr-automation`). An unadmitted organization raises `ProoflineError` with status `403` and `code` `"private_beta_required"`; an organization administrator can request access in Settings → Organization → Private beta in the Proofline console.

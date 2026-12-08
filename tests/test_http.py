@@ -2957,3 +2957,361 @@ async def test_export_ndjson_preserves_unicode_line_separators(mode: str) -> Non
                 assert len(exported.rows) == 1
                 assert exported.rows[0]["claim"] == row["claim"]
                 assert exported.next_cursor == "next-page"
+
+
+# ReviewProgress is imported inside each test so the rest of this file
+# still runs before the class exists.
+
+
+def test_review_progress_is_exported() -> None:
+    import proofline
+    from proofline import ReviewProgress
+
+    assert "ReviewProgress" in proofline.__all__
+    assert ReviewProgress.__module__ == "proofline.progress"
+
+
+def test_review_progress_holds_all_fields() -> None:
+    from proofline import ReviewProgress
+
+    run = models.RunProgress(attempts=2, state="RUNNING")
+    progress = ReviewProgress(
+        status="RUNNING",
+        run_progress=run,
+        elapsed=12.5,
+        remaining=287.5,
+        poll_count=3,
+    )
+
+    assert progress.status == "RUNNING"
+    assert progress.run_progress is run
+    assert progress.elapsed == 12.5
+    assert progress.remaining == 287.5
+    assert progress.poll_count == 3
+
+
+def test_review_progress_is_read_only() -> None:
+    import dataclasses
+
+    from proofline import ReviewProgress
+
+    progress = ReviewProgress(
+        status="PENDING", run_progress=None, elapsed=0.0, remaining=300.0, poll_count=1
+    )
+
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        progress.poll_count = 2  # type: ignore[misc]
+
+
+def test_review_progress_allows_missing_run_progress() -> None:
+    from proofline import ReviewProgress
+
+    progress = ReviewProgress(
+        status="PENDING", run_progress=None, elapsed=0.0, remaining=0.0, poll_count=1
+    )
+
+    assert progress.run_progress is None
+
+
+def test_sync_wait_reports_progress_for_each_unfinished_check(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from proofline import ReviewProgress
+
+    Clock(monkeypatch)
+    first = review("RUNNING")
+    first["run_progress"] = {"state": "QUEUED", "attempts": 0}
+    second = review("RUNNING")
+    second["run_progress"] = {"state": "RUNNING", "attempts": 1}
+    responses = [first, second, review("COMPLETED")]
+    updates: list[ReviewProgress] = []
+
+    with Server(lambda request, index: Reply(body=responses[index])) as server:
+        with ProoflineClient(SecretStr(TOKEN), base_url=server.url) as client:
+            result = client.wait_for_review(ORG, REVIEW, timeout=300, on_progress=updates.append)
+
+    assert result.status == "COMPLETED"
+    assert [update.poll_count for update in updates] == [1, 2]
+    assert [update.status for update in updates] == ["RUNNING", "RUNNING"]
+    assert [update.run_progress.state for update in updates] == ["QUEUED", "RUNNING"]
+    assert [update.run_progress.attempts for update in updates] == [0, 1]
+    assert [update.elapsed for update in updates] == [0, 5]
+    assert [update.remaining for update in updates] == [300, 295]
+
+
+@pytest.mark.parametrize("callback_kind", ["sync", "async"])
+async def test_async_wait_reports_progress_with_sync_or_async_callback(
+    callback_kind: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from proofline import ReviewProgress
+
+    Clock(monkeypatch)
+    first = review("RUNNING")
+    first["run_progress"] = {"state": "QUEUED", "attempts": 0}
+    second = review("RUNNING")
+    second["run_progress"] = {"state": "RUNNING", "attempts": 1}
+    responses = [first, second, review("COMPLETED")]
+    updates: list[ReviewProgress] = []
+
+    def sync_callback(progress: ReviewProgress) -> None:
+        updates.append(progress)
+
+    async def async_callback(progress: ReviewProgress) -> None:
+        await asyncio.sleep(0)
+        updates.append(progress)
+
+    callback = sync_callback if callback_kind == "sync" else async_callback
+
+    with Server(lambda request, index: Reply(body=responses[index])) as server:
+        async with AsyncProoflineClient(SecretStr(TOKEN), base_url=server.url) as client:
+            result = await client.wait_for_review(ORG, REVIEW, timeout=300, on_progress=callback)
+
+    assert result.status == "COMPLETED"
+    assert [update.poll_count for update in updates] == [1, 2]
+    assert [update.status for update in updates] == ["RUNNING", "RUNNING"]
+    assert [update.run_progress.state for update in updates] == ["QUEUED", "RUNNING"]
+    assert [update.run_progress.attempts for update in updates] == [0, 1]
+    assert [update.elapsed for update in updates] == [0, 5]
+    assert [update.remaining for update in updates] == [300, 295]
+
+
+@MODES
+async def test_wait_progress_reports_every_run_state(
+    mode: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from proofline import ReviewProgress
+
+    Clock(monkeypatch)
+    due = "2026-12-08T10:00:00+00:00"
+    last = "2026-12-08T09:59:00+00:00"
+    runs = [
+        {"state": "QUEUED", "attempts": 0, "due_at": due, "last_progress_at": None},
+        {"state": "RUNNING", "attempts": 1, "due_at": None, "last_progress_at": last},
+        {"state": "WAITING", "attempts": 1, "due_at": due, "last_progress_at": last},
+        {"state": "RETRY_SCHEDULED", "attempts": 2, "due_at": due, "last_progress_at": last},
+    ]
+    responses = []
+    for run in runs:
+        body = review("RUNNING")
+        body["run_progress"] = run
+        responses.append(body)
+    responses.append(review("COMPLETED"))
+    updates: list[ReviewProgress] = []
+
+    with Server(lambda request, index: Reply(body=responses[index])) as server:
+        async with session(mode, server.url) as client:
+            result = await call(client, "wait_for_review", ORG, REVIEW, on_progress=updates.append)
+
+    assert result.status == "COMPLETED"
+    assert [update.run_progress.state for update in updates] == [
+        "QUEUED",
+        "RUNNING",
+        "WAITING",
+        "RETRY_SCHEDULED",
+    ]
+    assert [update.run_progress.attempts for update in updates] == [0, 1, 1, 2]
+    assert [update.run_progress.due_at for update in updates] == [
+        datetime.fromisoformat(due),
+        None,
+        datetime.fromisoformat(due),
+        datetime.fromisoformat(due),
+    ]
+    assert [update.run_progress.last_progress_at for update in updates] == [
+        None,
+        datetime.fromisoformat(last),
+        datetime.fromisoformat(last),
+        datetime.fromisoformat(last),
+    ]
+
+
+@MODES
+async def test_wait_progress_reports_absent_or_null_run_progress_as_none(
+    mode: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from proofline import ReviewProgress
+
+    Clock(monkeypatch)
+    absent = review("PENDING")
+    absent.pop("run_progress", None)
+    null = review("RUNNING")
+    null["run_progress"] = None
+    responses = [absent, null, review("COMPLETED")]
+    updates: list[ReviewProgress] = []
+
+    with Server(lambda request, index: Reply(body=responses[index])) as server:
+        async with session(mode, server.url) as client:
+            result = await call(client, "wait_for_review", ORG, REVIEW, on_progress=updates.append)
+
+    assert result.status == "COMPLETED"
+    assert [update.status for update in updates] == ["PENDING", "RUNNING"]
+    assert [update.run_progress for update in updates] == [None, None]
+
+
+@MODES
+@pytest.mark.parametrize("final", ["COMPLETED", "FAILED", "STOPPED"])
+async def test_wait_progress_skips_the_final_check(
+    mode: str, final: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from proofline import ReviewProgress
+
+    Clock(monkeypatch)
+    responses = [review("RUNNING"), review(final)]
+    updates: list[ReviewProgress] = []
+
+    with Server(lambda request, index: Reply(body=responses[index])) as server:
+        async with session(mode, server.url) as client:
+            result = await call(client, "wait_for_review", ORG, REVIEW, on_progress=updates.append)
+        assert len(server.requests) == 2
+
+    assert result.status == final
+    assert [update.poll_count for update in updates] == [1]
+    assert [update.status for update in updates] == ["RUNNING"]
+
+
+@MODES
+@pytest.mark.parametrize("pass_none", [False, True])
+async def test_wait_without_progress_callback_is_unchanged(
+    mode: str, pass_none: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = Clock(monkeypatch)
+    responses = [review("PENDING"), review("RUNNING"), review("COMPLETED")]
+    kwargs: dict[str, Any] = {"on_progress": None} if pass_none else {}
+
+    with Server(lambda request, index: Reply(body=responses[index])) as server:
+        async with session(mode, server.url) as client:
+            result = await call(client, "wait_for_review", ORG, REVIEW, timeout=100, **kwargs)
+        assert len(server.requests) == 3
+
+    assert result.status == "COMPLETED"
+    assert clock.delays == [5, 10]
+
+
+@MODES
+async def test_wait_progress_skips_a_review_with_another_id(
+    mode: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from proofline import ReviewProgress
+
+    Clock(monkeypatch)
+    body = review("RUNNING")
+    body["id"] = "00000000-0000-4000-8000-00000000beef"
+    updates: list[ReviewProgress] = []
+
+    with Server(lambda request, index: Reply(body=body)) as server:
+        async with session(mode, server.url) as client:
+            with pytest.raises(ProoflineError) as raised:
+                await call(client, "wait_for_review", ORG, REVIEW, on_progress=updates.append)
+
+    assert raised.value.type == "urn:proofline:sdk:invalid-response"
+    assert updates == []
+
+
+@MODES
+async def test_wait_progress_stops_at_a_review_pinned_to_another_head(
+    mode: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from proofline import ReviewProgress
+
+    Clock(monkeypatch)
+    responses = [review("PENDING"), review_at(HEAD, "RUNNING"), review_at(HEAD)]
+    updates: list[ReviewProgress] = []
+
+    with Server(lambda request, index: Reply(body=responses[index])) as server:
+        async with session(mode, server.url) as client:
+            result = await call(
+                client,
+                "wait_for_review",
+                ORG,
+                REVIEW,
+                head_commit_sha=OTHER_HEAD,
+                on_progress=updates.append,
+            )
+        assert len(server.requests) == 2
+
+    assert result.status == "INCOMPLETE"
+    assert result.reason == "The review is pinned to another head commit."
+    assert [update.status for update in updates] == ["PENDING"]
+
+
+class ProgressBroke(Exception):
+    pass
+
+
+@pytest.mark.parametrize(
+    ("mode", "callback_kind"), [("sync", "sync"), ("async", "sync"), ("async", "async")]
+)
+async def test_wait_progress_callback_errors_reach_the_caller(
+    mode: str, callback_kind: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from proofline import ReviewProgress
+
+    clock = Clock(monkeypatch)
+
+    def sync_callback(progress: ReviewProgress) -> None:
+        raise ProgressBroke(progress.poll_count)
+
+    async def async_callback(progress: ReviewProgress) -> None:
+        await asyncio.sleep(0)
+        raise ProgressBroke(progress.poll_count)
+
+    callback = sync_callback if callback_kind == "sync" else async_callback
+
+    with Server(lambda request, index: Reply(body=review("RUNNING"))) as server:
+        async with session(mode, server.url) as client:
+            with pytest.raises(ProgressBroke) as raised:
+                await call(client, "wait_for_review", ORG, REVIEW, on_progress=callback)
+        assert len(server.requests) == 1
+
+    assert raised.value.args == (1,)
+    assert clock.delays == []
+
+
+@MODES
+@pytest.mark.parametrize(("callback_seconds", "delays"), [(97, [3]), (150, [])])
+async def test_slow_progress_callback_counts_against_the_timeout(
+    mode: str,
+    callback_seconds: float,
+    delays: list[float],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from proofline import ReviewProgress
+
+    clock = Clock(monkeypatch)
+    updates: list[ReviewProgress] = []
+
+    def slow_callback(progress: ReviewProgress) -> None:
+        updates.append(progress)
+        clock.now += callback_seconds
+
+    with Server(lambda request, index: Reply(body=review("RUNNING"))) as server:
+        async with session(mode, server.url) as client:
+            result = await call(
+                client, "wait_for_review", ORG, REVIEW, timeout=100, on_progress=slow_callback
+            )
+        assert len(server.requests) == 1
+
+    assert result.status == "TIMED_OUT"
+    assert [update.remaining for update in updates] == [100]
+    assert clock.delays == delays
+
+
+@MODES
+async def test_zero_timeout_reports_progress_once(
+    mode: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from proofline import ReviewProgress
+
+    clock = Clock(monkeypatch)
+    updates: list[ReviewProgress] = []
+
+    with Server(lambda request, index: Reply(body=review("RUNNING"))) as server:
+        async with session(mode, server.url) as client:
+            result = await call(
+                client, "wait_for_review", ORG, REVIEW, timeout=0, on_progress=updates.append
+            )
+        assert len(server.requests) == 1
+
+    assert result.status == "TIMED_OUT"
+    assert len(updates) == 1
+    assert (updates[0].poll_count, updates[0].elapsed, updates[0].remaining) == (1, 0, 0)
+    assert clock.delays == []

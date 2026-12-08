@@ -55,6 +55,7 @@ from .client import AsyncProoflineClient, ProoflineClient, ReviewFilters
 from .exports import ExportDataset, ExportFormat, ExportPage
 from .knowledge import KnowledgeResult
 from .outcomes import AssessmentGap, CheckGap, ReviewOutcome
+from .progress import ReviewProgress
 
 __all__ = [
     "AgentSession",
@@ -100,6 +101,7 @@ __all__ = [
     "ReviewFilters",
     "ReviewOutcome",
     "ReviewPage",
+    "ReviewProgress",
     "RevisionResponse",
     "RunNowMode",
     "RunNowRefusal",

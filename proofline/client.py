@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import math
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from string import hexdigits
@@ -67,6 +68,7 @@ from ._generated.models.review_routing_view_type_2 import ReviewRoutingViewType2
 from ._generated.models.review_summary import ReviewSummary
 from ._generated.models.run_now_request import RunNowRequest
 from ._generated.models.run_now_response import RunNowResponse
+from ._generated.models.run_progress import RunProgress
 from ._generated.models.start_session import StartSession
 from ._generated.models.stop_response import StopResponse
 from ._generated.types import UNSET, Response, Unset
@@ -76,6 +78,7 @@ from .exports import ExportDataset, ExportFormat, ExportPage, decode_export
 from .fixes import AsyncFixesClient, FixesClient
 from .knowledge import AsyncKnowledgeClient, KnowledgeClient
 from .outcomes import ReviewOutcome, outcome
+from .progress import ReviewProgress
 
 T = TypeVar("T")
 AgentSessionPrompt = AgentSessionPromptType0 | AgentSessionPromptType1
@@ -163,6 +166,19 @@ def _head_commit(value: str | None) -> None:
         or any(character not in hexdigits for character in value)
     ):
         raise ValueError("The head commit must be a full 40 or 64 character hexadecimal SHA.")
+
+
+def _review_progress(
+    review: CustomerReviewDetail, started: float, poll_count: int
+) -> ReviewProgress:
+    run_progress = review.run_progress
+    return ReviewProgress(
+        status=review.status,
+        run_progress=run_progress if isinstance(run_progress, RunProgress) else None,
+        elapsed=_transport.monotonic() - started,
+        remaining=_transport.remaining() or 0.0,
+        poll_count=poll_count,
+    )
 
 
 def _next_cursor(page: ReviewPage, seen: set[str]) -> str | None:
@@ -548,6 +564,7 @@ class ProoflineClient(Operations):
         *,
         timeout: float = 300,
         head_commit_sha: str | None = None,
+        on_progress: Callable[[ReviewProgress], object] | None = None,
     ) -> ReviewOutcome:
         """Wait for recorded review completion or return TIMED_OUT.
 
@@ -556,6 +573,14 @@ class ProoflineClient(Operations):
 
         head_commit_sha holds the outcome to that commit. A review pinned to
         another head ends the wait on that read and is never COMPLETED.
+
+        on_progress is an optional function that receives an update
+        after each check while the review is unfinished.
+
+        The final result is returned separately.
+
+        If the callback raises an error, the wait stops.
+        Time spent in the callback counts towards the timeout.
         """
 
         if not math.isfinite(timeout) or timeout < 0:
@@ -564,6 +589,8 @@ class ProoflineClient(Operations):
         url = _review_url(self._base_url, organization_id, review_id)
         last: CustomerReviewDetail | None = None
         interval = 5.0
+        polls = 0
+        started = _transport.monotonic()
         with _transport.review_wait_budget(timeout):
             while timeout == 0 or (_transport.remaining() or 0) > 0:
                 try:
@@ -574,9 +601,12 @@ class ProoflineClient(Operations):
                     if timeout > 0 and error.status == 0 and (_transport.remaining() or 0) <= 0:
                         break
                     raise
+                polls += 1
                 result = outcome(last, url, review_id=review_id, head_commit_sha=head_commit_sha)
                 if result is not None:
                     return result
+                if on_progress is not None:
+                    on_progress(_review_progress(last, started, polls))
                 budget = _transport.remaining()
                 if timeout == 0 or not budget:
                     break
@@ -945,13 +975,34 @@ class AsyncProoflineClient(AsyncOperations):
         *,
         timeout: float = 300,
         head_commit_sha: str | None = None,
+        on_progress: Callable[[ReviewProgress], object] | None = None,
     ) -> ReviewOutcome:
+        """Wait for recorded review completion or return TIMED_OUT.
+
+        A name lookup still running at the deadline returns TIMED_OUT; it never
+        reports completion.
+
+        head_commit_sha holds the outcome to that commit. A review pinned to
+        another head ends the wait on that read and is never COMPLETED.
+
+        on_progress is an optional function that receives an update
+        after each check while the review is unfinished. It can be a regular
+        function or an async function.
+
+        The final result is returned separately.
+
+        If the callback raises an error, the wait stops.
+        Time spent in the callback counts towards the timeout.
+        """
+
         if not math.isfinite(timeout) or timeout < 0:
             raise ValueError("The review timeout must be a finite nonnegative number of seconds.")
         _head_commit(head_commit_sha)
         url = _review_url(self._base_url, organization_id, review_id)
         last: CustomerReviewDetail | None = None
         interval = 5.0
+        polls = 0
+        started = _transport.monotonic()
         with _transport.review_wait_budget(timeout):
             while timeout == 0 or (_transport.remaining() or 0) > 0:
                 try:
@@ -962,9 +1013,14 @@ class AsyncProoflineClient(AsyncOperations):
                     if timeout > 0 and error.status == 0 and (_transport.remaining() or 0) <= 0:
                         break
                     raise
+                polls += 1
                 result = outcome(last, url, review_id=review_id, head_commit_sha=head_commit_sha)
                 if result is not None:
                     return result
+                if on_progress is not None:
+                    reported = on_progress(_review_progress(last, started, polls))
+                    if inspect.isawaitable(reported):
+                        await reported
                 budget = _transport.remaining()
                 if timeout == 0 or not budget:
                     break
